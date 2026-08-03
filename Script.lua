@@ -260,7 +260,7 @@ Combat:Button({
 
         local closest, dist = nil, math.huge
         for _, plr in pairs(Players:GetPlayers()) do
-            if plr \~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+            if plr \\~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
                 local d = (plr.Character.HumanoidRootPart.Position - myRoot.Position).Magnitude
                 if d < dist then
                     dist = d
@@ -292,7 +292,7 @@ RunService.RenderStepped:Connect(function()
     local shortest = math.huge
 
     for _, plr in pairs(Players:GetPlayers()) do
-        if plr \~= LocalPlayer and plr.Character then
+        if plr \\~= LocalPlayer and plr.Character then
             local role = getRole(plr)
             local part = plr.Character:FindFirstChild("Head") or plr.Character:FindFirstChild("HumanoidRootPart")
             if part then
