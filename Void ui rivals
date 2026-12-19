@@ -1,0 +1,1171 @@
+--[[
+    RIVALS · VOID LIB EDITION — PART 1/2
+    Single-file · loadstring compatible
+    Executor: getgenv, hookfunction, hookmetamethod, getconnections,
+              firetouchinterest, Drawing, VirtualInputManager
+    English only.
+]]
+
+--=====================================================================
+-- 0. SERVICES & GLOBALS
+--=====================================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local ENV = getgenv()
+ENV.RIVALS_BROK = ENV.RIVALS_BROK or {}
+local HUB = ENV.RIVALS_BROK
+
+-- Void Lib raw URL (set a real public URL, or leave blank to use fallback UI)
+local VOID_URL = "https://raw.githubusercontent.com/Void-Scripts/Void-Lib/main/VoidLib.lua"
+
+--=====================================================================
+-- 1. CONFIG (defaults ON so you can see it working immediately)
+--=====================================================================
+local Config = {
+    Aimbot = {
+        Enabled = true,
+        Keybind = Enum.KeyCode.E,
+        HoldMode = false,
+        FOV = 220,
+        Smoothing = 0.45,
+        TargetMode = "Nearest",
+        AimPart = "Head",
+        TeamCheck = true,
+        VisibleCheck = false,
+        ShowFOV = true,
+        FOVColor = Color3.fromRGB(255, 255, 255),
+        ShowCenter = true,
+    },
+    ESP = {
+        Enabled = true,
+        Boxes = true,
+        HealthBar = true,
+        Names = true,
+        Distance = true,
+        Skeletons = true,
+        Chams = true,
+        Tracers = true,
+        TeamColor = true,
+        MaxDistance = 1000,
+        AliveOnly = true,
+        TeamCheck = true,
+    },
+    Silent = {
+        Enabled = false,
+        Keybind = Enum.KeyCode.Q,
+        AimPart = "Head",
+        HitChance = 100,
+        FOV = 260,
+        VisibleCheck = false,
+        TeamCheck = true,
+    },
+    Trigger = {
+        Enabled = false,
+        Keybind = Enum.KeyCode.R,
+        HoldMode = false,
+        FOV = 80,
+        Delay = 50,
+        Burst = false,
+        BurstCount = 3,
+        VisibleCheck = false,
+        TeamCheck = true,
+    },
+    Movement = {
+        SpeedEnabled = false,
+        SpeedValue = 32,
+        JumpEnabled = false,
+        JumpValue = 80,
+        FlyEnabled = false,
+        FlySpeed = 50,
+        NoclipEnabled = false,
+    },
+    Misc = {
+        AntiAFK = true,
+        RapidFire = false,
+        RapidFireDelay = 0.05,
+        HitboxExpand = false,
+        HitboxSize = 2.5,
+    },
+    Teleport = {
+        SavedPos = nil,
+    },
+}
+
+--=====================================================================
+-- 2. STATE
+--=====================================================================
+local State = {
+    AimbotHeld = false,
+    SilentHeld = false,
+    TriggerHeld = false,
+    ESPObjects = {},
+    ChamsHighlights = {},
+    FlyConnection = nil,
+    NoclipConnection = nil,
+    AntiAFKConnection = nil,
+    OriginalWalkSpeed = 16,
+    OriginalJumpPower = 50,
+    HookedNamecall = false,
+    OriginalNamecall = nil,
+    LastTarget = nil,
+}
+
+--=====================================================================
+-- 3. HELPERS
+--=====================================================================
+local function safeCall(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[BROK] safeCall:", err) end
+    return ok
+end
+
+local function getCharacter(player)
+    return player and player.Character
+end
+
+local function getHumanoid(player)
+    local char = getCharacter(player)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot(player)
+    local char = getCharacter(player)
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isAlive(player)
+    local hum = getHumanoid(player)
+    return hum and hum.Health > 0
+end
+
+local function getAimPart(player, partName)
+    local char = getCharacter(player)
+    if not char then return nil end
+    local part = char:FindFirstChild(partName)
+    if part and part:IsA("BasePart") then return part end
+    return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+end
+
+-- World-to-screen with GUI inset fix so Drawing aligns with viewport center
+local function worldToScreen(pos)
+    local screen, onScreen = Camera:WorldToViewportPoint(pos)
+    if not onScreen then return nil end
+    return Vector2.new(screen.X, screen.Y)
+end
+
+-- Correct screen center in Drawing space (account for topbar inset on mobile)
+local function getCenter()
+    local inset = GuiService:GetGuiInset()
+    local vp = Camera.ViewportSize
+    return Vector2.new(vp.X / 2, vp.Y / 2 + inset.Y / 2)
+end
+
+local function getMousePos()
+    return UserInputService:GetMouseLocation()
+end
+
+--=====================================================================
+-- 4. ENEMIES + VISIBILITY
+--=====================================================================
+local function getEnemies(teamCheck, aliveOnly)
+    local enemies = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if teamCheck and player.Team == LocalPlayer.Team then continue end
+        if aliveOnly and not isAlive(player) then continue end
+        if getRoot(player) then
+            table.insert(enemies, player)
+        end
+    end
+    return enemies
+end
+
+local function isVisible(player, partName)
+    local part = getAimPart(player, partName or "Head")
+    if not part then return false end
+    local origin = Camera.CFrame.Position
+    local direction = part.Position - origin
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {LocalPlayer.Character, Camera}
+    local result = Workspace:Raycast(origin, direction, params)
+    if not result then return true end
+    return result.Instance:IsDescendantOf(player.Character)
+end
+
+--=====================================================================
+-- 5. TARGET SELECTION
+--=====================================================================
+local function getTarget(mode, fov, partName, teamCheck, visibleCheck)
+    local mousePos = getMousePos()
+    local center = getCenter()
+    local best, bestScore = nil, math.huge
+
+    for _, player in ipairs(getEnemies(teamCheck, true)) do
+        local part = getAimPart(player, partName)
+        if not part then continue end
+        local screenPos = worldToScreen(part.Position)
+        if not screenPos then continue end
+
+        local dist = (screenPos - center).Magnitude
+        if dist > fov then continue end
+        if visibleCheck and not isVisible(player, partName) then continue end
+
+        local score = dist
+        if mode == "LowestHP" then
+            local hum = getHumanoid(player)
+            score = hum and hum.Health or 1000
+        elseif mode == "Crosshair" then
+            score = (screenPos - mousePos).Magnitude
+        end
+
+        if score < bestScore then
+            bestScore = score
+            best = player
+        end
+    end
+    return best
+end
+
+--=====================================================================
+-- 6. CENTER MARKER + DEBUG LABEL + FOV CIRCLE
+--=====================================================================
+local centerDot = Drawing.new("Circle")
+centerDot.Visible = false
+centerDot.Radius = 3
+centerDot.Filled = true
+centerDot.Color = Color3.fromRGB(255, 0, 0)
+centerDot.Transparency = 1
+
+local centerHLine = Drawing.new("Line")
+centerHLine.Visible = false
+centerHLine.Thickness = 1
+centerHLine.Color = Color3.fromRGB(255, 0, 0)
+centerHLine.Transparency = 1
+
+local centerVLine = Drawing.new("Line")
+centerVLine.Visible = false
+centerVLine.Thickness = 1
+centerVLine.Color = Color3.fromRGB(255, 0, 0)
+centerVLine.Transparency = 1
+
+local debugLabel = Drawing.new("Text")
+debugLabel.Visible = true
+debugLabel.Size = 16
+debugLabel.Center = true
+debugLabel.Outline = true
+debugLabel.OutlineColor = Color3.fromRGB(0, 0, 0)
+debugLabel.Color = Color3.fromRGB(255, 255, 255)
+debugLabel.Transparency = 1
+debugLabel.Text = "BROK LOADING..."
+
+local FOVCircle = Drawing.new("Circle")
+FOVCircle.Visible = false
+FOVCircle.Thickness = 1
+FOVCircle.Filled = false
+FOVCircle.Transparency = 1
+FOVCircle.NumSides = 64
+FOVCircle.Color = Config.Aimbot.FOVColor
+
+local function updateOverlays()
+    local center = getCenter()
+    local showCenter = Config.Aimbot.Enabled and Config.Aimbot.ShowCenter
+    centerDot.Visible = showCenter
+    centerHLine.Visible = showCenter
+    centerVLine.Visible = showCenter
+    if showCenter then
+        centerDot.Position = center
+        centerHLine.From = Vector2.new(center.X - 10, center.Y)
+        centerHLine.To = Vector2.new(center.X + 10, center.Y)
+        centerVLine.From = Vector2.new(center.X, center.Y - 10)
+        centerVLine.To = Vector2.new(center.X, center.Y + 10)
+    end
+
+    if Config.Aimbot.ShowFOV and Config.Aimbot.Enabled then
+        FOVCircle.Visible = true
+        FOVCircle.Radius = Config.Aimbot.FOV
+        FOVCircle.Position = center
+        FOVCircle.Color = Config.Aimbot.FOVColor
+    else
+        FOVCircle.Visible = false
+    end
+
+    debugLabel.Position = Vector2.new(center.X, 30)
+    local tgt = State.LastTarget and State.LastTarget.Name or "none"
+    debugLabel.Text = string.format(
+        "AIM:%s ESP:%s SILENT:%s TRIG:%s TGT:%s",
+        Config.Aimbot.Enabled and "ON" or "OFF",
+        Config.ESP.Enabled and "ON" or "OFF",
+        Config.Silent.Enabled and "ON" or "OFF",
+        Config.Trigger.Enabled and "ON" or "OFF",
+        tgt
+    )
+end
+
+--=====================================================================
+-- 7. AIMBOT (with mouse-move fallback chain)
+--=====================================================================
+local function moveMouse(dx, dy)
+    if mousemoverel then
+        pcall(mousemoverel, dx, dy)
+    elseif mousemoveabs then
+        local cur = getMousePos()
+        pcall(mousemoveabs, cur.X + dx, cur.Y + dy)
+    end
+end
+
+local function aimbotStep()
+    if not Config.Aimbot.Enabled then
+        State.LastTarget = nil
+        return
+    end
+    if Config.Aimbot.HoldMode and not State.AimbotHeld then
+        State.LastTarget = nil
+        return
+    end
+
+    local target = getTarget(
+        Config.Aimbot.TargetMode,
+        Config.Aimbot.FOV,
+        Config.Aimbot.AimPart,
+        Config.Aimbot.TeamCheck,
+        Config.Aimbot.VisibleCheck
+    )
+    State.LastTarget = target
+    if not target then return end
+
+    local part = getAimPart(target, Config.Aimbot.AimPart)
+    if not part then return end
+    local screenPos = worldToScreen(part.Position)
+    if not screenPos then return end
+
+    local center = getCenter()
+    local current = getMousePos()
+
+    local dx = (screenPos.X - center.X) * Config.Aimbot.Smoothing
+    local dy = (screenPos.Y - center.Y) * Config.Aimbot.Smoothing
+
+    -- directly move cursor toward target relative to screen center
+    moveMouse(dx, dy)
+end
+
+--=====================================================================
+-- 8. ESP
+--=====================================================================
+local function createESP(player)
+    if State.ESPObjects[player] then return end
+    local objects = {
+        Box = Drawing.new("Square"),
+        HealthBar = Drawing.new("Square"),
+        HealthBarBg = Drawing.new("Square"),
+        Name = Drawing.new("Text"),
+        Distance = Drawing.new("Text"),
+        Tracer = Drawing.new("Line"),
+        Skeleton = {},
+    }
+    objects.Box.Thickness = 1
+    objects.Box.Filled = false
+    objects.Box.Transparency = 1
+    objects.HealthBarBg.Thickness = 1
+    objects.HealthBarBg.Filled = true
+    objects.HealthBarBg.Color = Color3.fromRGB(0, 0, 0)
+    objects.HealthBarBg.Transparency = 0.7
+    objects.HealthBar.Thickness = 1
+    objects.HealthBar.Filled = true
+    objects.HealthBar.Transparency = 1
+    objects.Name.Size = 14
+    objects.Name.Center = true
+    objects.Name.Outline = true
+    objects.Name.OutlineColor = Color3.fromRGB(0, 0, 0)
+    objects.Name.Transparency = 1
+    objects.Distance.Size = 12
+    objects.Distance.Center = true
+    objects.Distance.Outline = true
+    objects.Distance.OutlineColor = Color3.fromRGB(0, 0, 0)
+    objects.Distance.Transparency = 1
+    objects.Tracer.Thickness = 1
+    objects.Tracer.Transparency = 1
+    State.ESPObjects[player] = objects
+end
+
+local function removeESP(player)
+    local objects = State.ESPObjects[player]
+    if not objects then return end
+    for _, obj in pairs(objects) do
+        if typeof(obj) == "table" then
+            for _, sub in pairs(obj) do
+                if sub and sub.Remove then sub:Remove() end
+            end
+        elseif obj and obj.Remove then
+            obj:Remove()
+        end
+    end
+    State.ESPObjects[player] = nil
+end
+
+local function setESPVisible(objects, visible)
+    for _, obj in pairs(objects) do
+        if typeof(obj) == "table" then
+            for _, sub in pairs(obj) do
+                if sub and sub.Visible ~= nil then sub.Visible = visible end
+            end
+        elseif obj and obj.Visible ~= nil then
+            obj.Visible = visible
+        end
+    end
+end
+
+local function updateESP()
+    if not Config.ESP.Enabled then
+        for player in pairs(State.ESPObjects) do removeESP(player) end
+        return
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if Config.ESP.TeamCheck and player.Team == LocalPlayer.Team then removeESP(player) continue end
+        if Config.ESP.AliveOnly and not isAlive(player) then removeESP(player) continue end
+        local root = getRoot(player)
+        if not root then removeESP(player) continue end
+        local distance = (root.Position - Camera.CFrame.Position).Magnitude
+        if distance > Config.ESP.MaxDistance then removeESP(player) continue end
+
+        createESP(player)
+        local objects = State.ESPObjects[player]
+        local head = getAimPart(player, "Head")
+        local torso = getAimPart(player, "HumanoidRootPart")
+        if not head or not torso then continue end
+        local headScreen = worldToScreen(head.Position)
+        local torsoScreen = worldToScreen(torso.Position)
+        if not headScreen or not torsoScreen then setESPVisible(objects, false) continue end
+
+        local height = math.abs(torsoScreen.Y - headScreen.Y) * 2
+        local width = height * 0.5
+        local boxPos = Vector2.new(torsoScreen.X - width / 2, headScreen.Y - height * 0.1)
+
+        objects.Box.Visible = Config.ESP.Boxes
+        objects.Box.Position = boxPos
+        objects.Box.Size = Vector2.new(width, height)
+        if Config.ESP.TeamColor then
+            objects.Box.Color = player.TeamColor and player.TeamColor.Color or Color3.fromRGB(255, 80, 80)
+        else
+            objects.Box.Color = Color3.fromRGB(255, 80, 80)
+        end
+
+        local hum = getHumanoid(player)
+        local health = hum and hum.Health or 0
+        local maxHealth = hum and hum.MaxHealth or 100
+        local ratio = math.clamp(health / maxHealth, 0, 1)
+        local bw = 3
+        objects.HealthBarBg.Visible = Config.ESP.HealthBar
+        objects.HealthBarBg.Position = Vector2.new(boxPos.X - bw - 2, boxPos.Y)
+        objects.HealthBarBg.Size = Vector2.new(bw, height)
+        objects.HealthBar.Visible = Config.ESP.HealthBar
+        objects.HealthBar.Position = Vector2.new(boxPos.X - bw - 2, boxPos.Y + height * (1 - ratio))
+        objects.HealthBar.Size = Vector2.new(bw, height * ratio)
+        objects.HealthBar.Color = Color3.fromRGB(0, 255, 0):Lerp(Color3.fromRGB(255, 0, 0), 1 - ratio)
+
+        objects.Name.Visible = Config.ESP.Names
+        objects.Name.Position = Vector2.new(boxPos.X + width / 2, boxPos.Y - 16)
+        objects.Name.Text = player.Name
+
+        objects.Distance.Visible = Config.ESP.Distance
+        objects.Distance.Position = Vector2.new(boxPos.X + width / 2, boxPos.Y + height + 4)
+        objects.Distance.Text = string.format("%d studs", math.floor(distance))
+
+        objects.Tracer.Visible = Config.ESP.Tracers
+        objects.Tracer.From = Vector2.new(getCenter().X, Camera.ViewportSize.Y)
+        objects.Tracer.To = Vector2.new(torsoScreen.X, torsoScreen.Y)
+        objects.Tracer.Color = objects.Box.Color
+
+        if Config.ESP.Chams then
+            local highlight = State.ChamsHighlights[player]
+            if not highlight or not highlight.Parent then
+                highlight = Instance.new("Highlight")
+                highlight.Name = "BROK_Chams"
+                highlight.FillColor = Color3.fromRGB(255, 0, 0)
+                highlight.FillTransparency = 0.5
+                highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+                highlight.OutlineTransparency = 0
+                highlight.Parent = player.Character
+                State.ChamsHighlights[player] = highlight
+            end
+            highlight.Adornee = player.Character
+        else
+            local highlight = State.ChamsHighlights[player]
+            if highlight then highlight:Destroy() State.ChamsHighlights[player] = nil end
+        end
+
+        if Config.ESP.Skeletons then
+            local parts = {
+                Head = head,
+                Torso = torso,
+                LeftLeg = getAimPart(player, "LeftUpperLeg") or getAimPart(player, "LeftLeg"),
+                RightLeg = getAimPart(player, "RightUpperLeg") or getAimPart(player, "RightLeg"),
+            }
+            local connections = {{"Head","Torso"},{"Torso","LeftLeg"},{"Torso","RightLeg"}}
+            for i, conn in ipairs(connections) do
+                local line = objects.Skeleton[i]
+                if not line then
+                    line = Drawing.new("Line")
+                    line.Thickness = 1
+                    line.Transparency = 1
+                    objects.Skeleton[i] = line
+                end
+                local p1, p2 = parts[conn[1]], parts[conn[2]]
+                if p1 and p2 then
+                    local s1, s2 = worldToScreen(p1.Position), worldToScreen(p2.Position)
+                    if s1 and s2 then
+                        line.Visible = true
+                        line.From = s1
+                        line.To = s2
+                        line.Color = objects.Box.Color
+                    else
+                        line.Visible = false
+                    end
+                else
+                    line.Visible = false
+                end
+            end
+        else
+            for _, line in pairs(objects.Skeleton) do
+                if line then line.Visible = false end
+            end
+        end
+    end
+end
+
+--=====================================================================
+-- 9. SILENT AIM (namecall hook)
+--=====================================================================
+local function silentAimTarget()
+    if not Config.Silent.Enabled then return nil end
+    if not State.SilentHeld then return nil end
+    return getTarget("Nearest", Config.Silent.FOV, Config.Silent.AimPart, Config.Silent.TeamCheck, Config.Silent.VisibleCheck)
+end
+
+local function installSilentHook()
+    if State.HookedNamecall then return end
+    local mt = getrawmetatable(game)
+    if not mt then return end
+    local oldNamecall = mt.__namecall
+    State.OriginalNamecall = oldNamecall
+    setreadonly(mt, false)
+    mt.__namecall = newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        local args = {...}
+        if method == "FireServer" or method == "InvokeServer" then
+            local target = silentAimTarget()
+            if target then
+                local part = getAimPart(target, Config.Silent.AimPart)
+                if part then
+                    for i, arg in ipairs(args) do
+                        if typeof(arg) == "CFrame" then
+                            args[i] = CFrame.new(Camera.CFrame.Position, part.Position)
+                        elseif typeof(arg) == "Vector3" then
+                            args[i] = part.Position
+                        end
+                    end
+                end
+            end
+        end
+        if method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "Raycast" then
+            local target = silentAimTarget()
+            if target then
+                local part = getAimPart(target, Config.Silent.AimPart)
+                if part then
+                    local origin = Camera.CFrame.Position
+                    local direction = (part.Position - origin).Unit * 1000
+                    if method == "Raycast" then
+                        if args[1] then args[1] = origin end
+                        if args[2] then args[2] = direction end
+                    else
+                        if args[1] and typeof(args[1]) == "Ray" then
+                            args[1] = Ray.new(origin, direction)
+                        end
+                    end
+                end
+            end
+        end
+        return oldNamecall(self, unpack(args))
+    end)
+    setreadonly(mt, true)
+    State.HookedNamecall = true
+end
+--=====================================================================
+-- 10. TRIGGERBOT
+--=====================================================================
+local lastTriggerTime = 0
+
+local function triggerbotStep()
+    if not Config.Trigger.Enabled then return end
+    if Config.Trigger.HoldMode and not State.TriggerHeld then return end
+
+    local now = tick()
+    if now - lastTriggerTime < Config.Trigger.Delay / 1000 then return end
+
+    local target = getTarget(
+        "Crosshair",
+        Config.Trigger.FOV,
+        "Head",
+        Config.Trigger.TeamCheck,
+        Config.Trigger.VisibleCheck
+    )
+    if not target then return end
+
+    local part = getAimPart(target, "Head")
+    if not part then return end
+    local screenPos = worldToScreen(part.Position)
+    if not screenPos then return end
+
+    local center = getCenter()
+    if (screenPos - center).Magnitude > Config.Trigger.FOV then return end
+
+    VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+    task.wait(0.01)
+    VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+
+    if Config.Trigger.Burst then
+        for i = 2, Config.Trigger.BurstCount do
+            task.wait(0.03)
+            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+            task.wait(0.01)
+            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+        end
+    end
+
+    lastTriggerTime = now
+end
+
+--=====================================================================
+-- 11. MOVEMENT
+--=====================================================================
+local function updateSpeed()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if Config.Movement.SpeedEnabled then
+        hum.WalkSpeed = Config.Movement.SpeedValue
+    else
+        hum.WalkSpeed = State.OriginalWalkSpeed
+    end
+end
+
+local function updateJump()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if Config.Movement.JumpEnabled then
+        hum.JumpPower = Config.Movement.JumpValue
+        hum.UseJumpPower = true
+    else
+        hum.JumpPower = State.OriginalJumpPower
+    end
+end
+
+local function startFly()
+    if State.FlyConnection then return end
+    local root = getRoot(LocalPlayer)
+    if not root then return end
+
+    local velocity = Instance.new("BodyVelocity")
+    velocity.Name = "BROK_Fly"
+    velocity.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+    velocity.Velocity = Vector3.zero
+    velocity.Parent = root
+
+    State.FlyConnection = RunService.RenderStepped:Connect(function()
+        if not Config.Movement.FlyEnabled then
+            if velocity then velocity:Destroy() end
+            if State.FlyConnection then
+                State.FlyConnection:Disconnect()
+                State.FlyConnection = nil
+            end
+            return
+        end
+        local cam = Camera.CFrame
+        local move = Vector3.zero
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then move += cam.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then move -= cam.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then move -= cam.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then move += cam.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.new(0, 1, 0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.new(0, 1, 0) end
+        velocity.Velocity = move * Config.Movement.FlySpeed
+    end)
+end
+
+local function stopFly()
+    if State.FlyConnection then
+        State.FlyConnection:Disconnect()
+        State.FlyConnection = nil
+    end
+    local root = getRoot(LocalPlayer)
+    if root then
+        local v = root:FindFirstChild("BROK_Fly")
+        if v then v:Destroy() end
+    end
+end
+
+local function startNoclip()
+    if State.NoclipConnection then return end
+    State.NoclipConnection = RunService.Stepped:Connect(function()
+        if not Config.Movement.NoclipEnabled then
+            if State.NoclipConnection then
+                State.NoclipConnection:Disconnect()
+                State.NoclipConnection = nil
+            end
+            return
+        end
+        local char = LocalPlayer.Character
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = false
+                end
+            end
+        end
+    end)
+end
+
+local function stopNoclip()
+    if State.NoclipConnection then
+        State.NoclipConnection:Disconnect()
+        State.NoclipConnection = nil
+    end
+    local char = LocalPlayer.Character
+    if char then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = true
+            end
+        end
+    end
+end
+
+--=====================================================================
+-- 12. TELEPORT
+--=====================================================================
+local function teleportTo(pos)
+    local root = getRoot(LocalPlayer)
+    if root then
+        root.CFrame = CFrame.new(pos)
+    end
+end
+
+local function teleportToPlayer(player)
+    local root = getRoot(player)
+    if root then
+        teleportTo(root.Position + Vector3.new(0, 3, 0))
+    end
+end
+
+local function savePosition()
+    local root = getRoot(LocalPlayer)
+    if root then
+        Config.Teleport.SavedPos = root.Position
+    end
+end
+
+local function loadPosition()
+    if Config.Teleport.SavedPos then
+        teleportTo(Config.Teleport.SavedPos)
+    end
+end
+
+--=====================================================================
+-- 13. MISC
+--=====================================================================
+local function startAntiAFK()
+    if State.AntiAFKConnection then return end
+    State.AntiAFKConnection = LocalPlayer.Idled:Connect(function()
+        if Config.Misc.AntiAFK then
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.W, false, game)
+            task.wait(0.1)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.W, false, game)
+        end
+    end)
+end
+
+local function stopAntiAFK()
+    if State.AntiAFKConnection then
+        State.AntiAFKConnection:Disconnect()
+        State.AntiAFKConnection = nil
+    end
+end
+
+local function updateHitbox()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        if not char then continue end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then continue end
+        if Config.Misc.HitboxExpand then
+            root.Size = Vector3.new(Config.Misc.HitboxSize, Config.Misc.HitboxSize, Config.Misc.HitboxSize)
+            root.Transparency = 0.5
+        else
+            root.Size = Vector3.new(2, 2, 1)
+            root.Transparency = 1
+        end
+    end
+end
+
+local function rapidFireStep()
+    if not Config.Misc.RapidFire then return end
+    if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+        task.wait(Config.Misc.RapidFireDelay)
+        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+    end
+end
+
+--=====================================================================
+-- 14. INPUT HANDLING
+--=====================================================================
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Config.Aimbot.Keybind then State.AimbotHeld = true end
+    if input.KeyCode == Config.Silent.Keybind then State.SilentHeld = true end
+    if input.KeyCode == Config.Trigger.Keybind then State.TriggerHeld = true end
+end)
+
+UserInputService.InputEnded:Connect(function(input, gameProcessed)
+    if input.KeyCode == Config.Aimbot.Keybind then State.AimbotHeld = false end
+    if input.KeyCode == Config.Silent.Keybind then State.SilentHeld = false end
+    if input.KeyCode == Config.Trigger.Keybind then State.TriggerHeld = false end
+end)
+
+--=====================================================================
+-- 15. MAIN LOOP
+--=====================================================================
+local function mainLoop()
+    safeCall(aimbotStep)
+    safeCall(updateESP)
+    safeCall(updateOverlays)
+    safeCall(triggerbotStep)
+    safeCall(updateSpeed)
+    safeCall(updateJump)
+
+    if Config.Movement.FlyEnabled and not State.FlyConnection then
+        safeCall(startFly)
+    elseif not Config.Movement.FlyEnabled and State.FlyConnection then
+        safeCall(stopFly)
+    end
+
+    if Config.Movement.NoclipEnabled and not State.NoclipConnection then
+        safeCall(startNoclip)
+    elseif not Config.Movement.NoclipEnabled and State.NoclipConnection then
+        safeCall(stopNoclip)
+    end
+
+    safeCall(updateHitbox)
+    safeCall(rapidFireStep)
+end
+
+RunService.RenderStepped:Connect(mainLoop)
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        State.OriginalWalkSpeed = hum.WalkSpeed
+        State.OriginalJumpPower = hum.JumpPower
+    end
+    for player in pairs(State.ESPObjects) do
+        removeESP(player)
+    end
+    State.ChamsHighlights = {}
+end)
+
+safeCall(installSilentHook)
+if Config.Misc.AntiAFK then safeCall(startAntiAFK) end
+
+--=====================================================================
+-- 16. UNLOAD
+--=====================================================================
+local function unload()
+    for player in pairs(State.ESPObjects) do removeESP(player) end
+    for _, hl in pairs(State.ChamsHighlights) do
+        if hl then hl:Destroy() end
+    end
+    centerDot:Remove()
+    centerHLine:Remove()
+    centerVLine:Remove()
+    debugLabel:Remove()
+    FOVCircle:Remove()
+    safeCall(stopFly)
+    safeCall(stopNoclip)
+    safeCall(stopAntiAFK)
+    if State.OriginalNamecall then
+        local mt = getrawmetatable(game)
+        setreadonly(mt, false)
+        mt.__namecall = State.OriginalNamecall
+        setreadonly(mt, true)
+    end
+    ENV.RIVALS_BROK = nil
+    print("[BROK] Unloaded.")
+end
+HUB.Unload = unload
+
+--=====================================================================
+-- 17. VOID LIB INIT + FALLBACK MINIMAL UI
+--=====================================================================
+local function buildFallbackUI()
+    -- Minimal draggable toggle panel if Void lib fails
+    local ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name = "BROK_FallbackUI"
+    ScreenGui.ResetOnSpawn = false
+    ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+    local Frame = Instance.new("Frame")
+    Frame.Size = UDim2.new(0, 220, 0, 330)
+    Frame.Position = UDim2.new(0, 20, 0.5, -165)
+    Frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    Frame.BorderSizePixel = 0
+    Frame.Active = true
+    Frame.Draggable = true
+    Frame.Parent = ScreenGui
+
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(1, 0, 0, 28)
+    Title.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
+    Title.BorderSizePixel = 0
+    Title.Text = "BROK · RIVALS (fallback)"
+    Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+    Title.TextSize = 14
+    Title.Font = Enum.Font.GothamBold
+    Title.Parent = Frame
+
+    local list = Instance.new("Frame")
+    list.Size = UDim2.new(1, -10, 1, -36)
+    list.Position = UDim2.new(0, 5, 0, 32)
+    list.BackgroundTransparency = 1
+    list.Parent = Frame
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = list
+
+    local function addToggle(label, getter, setter)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 26)
+        btn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+        btn.BorderSizePixel = 0
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.TextSize = 13
+        btn.Font = Enum.Font.Gotham
+        btn.Text = string.format("%s: %s", label, getter() and "ON" or "OFF")
+        btn.Parent = list
+        btn.MouseButton1Click:Connect(function()
+            setter(not getter())
+            btn.Text = string.format("%s: %s", label, getter() and "ON" or "OFF")
+        end)
+    end
+
+    addToggle("Aimbot", function() return Config.Aimbot.Enabled end, function(v) Config.Aimbot.Enabled = v end)
+    addToggle("ESP", function() return Config.ESP.Enabled end, function(v) Config.ESP.Enabled = v end)
+    addToggle("Silent", function() return Config.Silent.Enabled end, function(v) Config.Silent.Enabled = v end)
+    addToggle("Trigger", function() return Config.Trigger.Enabled end, function(v) Config.Trigger.Enabled = v end)
+    addToggle("Speed", function() return Config.Movement.SpeedEnabled end, function(v) Config.Movement.SpeedEnabled = v end)
+    addToggle("Fly", function() return Config.Movement.FlyEnabled end, function(v) Config.Movement.FlyEnabled = v end)
+    addToggle("Noclip", function() return Config.Movement.NoclipEnabled end, function(v) Config.Movement.NoclipEnabled = v end)
+    addToggle("Hitbox", function() return Config.Misc.HitboxExpand end, function(v) Config.Misc.HitboxExpand = v end)
+
+    local unloadBtn = Instance.new("TextButton")
+    unloadBtn.Size = UDim2.new(1, 0, 0, 26)
+    unloadBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
+    unloadBtn.BorderSizePixel = 0
+    unloadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    unloadBtn.TextSize = 13
+    unloadBtn.Font = Enum.Font.GothamBold
+    unloadBtn.Text = "UNLOAD"
+    unloadBtn.Parent = list
+    unloadBtn.MouseButton1Click:Connect(function()
+        ScreenGui:Destroy()
+        unload()
+    end)
+end
+
+local function initUI()
+    local Void = nil
+    if VOID_URL and VOID_URL ~= "" then
+        local ok, res = pcall(function()
+            return loadstring(game:HttpGet(VOID_URL))()
+        end)
+        if ok and res then
+            Void = res
+        else
+            warn("[BROK] Void lib failed to load, using fallback UI")
+        end
+    end
+
+    if not Void then
+        buildFallbackUI()
+        return
+    end
+
+    -- Try to detect Void API surface
+    local Window
+    if Void.CreateWindow then
+        Window = Void:CreateWindow({
+            Name = "BROK · RIVALS",
+            LoadingTitle = "BROK",
+            LoadingSubtitle = "Rivals Edition",
+            Theme = "Default",
+        })
+    elseif Void.new then
+        Window = Void.new({ Name = "BROK · RIVALS" })
+    else
+        warn("[BROK] Unknown Void API, using fallback UI")
+        buildFallbackUI()
+        return
+    end
+
+    local function createTab(name)
+        if Window.CreateTab then return Window:CreateTab(name) end
+        if Window.newTab then return Window:newTab(name) end
+    end
+
+    local function addToggle(tab, name, default, cb)
+        if tab.CreateToggle then
+            return tab:CreateToggle({ Name = name, CurrentValue = default, Flag = name, Callback = cb })
+        elseif tab.AddToggle then
+            return tab:AddToggle({ Name = name, Default = default, Callback = cb })
+        end
+    end
+
+    local function addSlider(tab, name, min, max, default, cb)
+        if tab.CreateSlider then
+            return tab:CreateSlider({ Name = name, Range = {min, max}, Increment = 1, CurrentValue = default, Flag = name, Callback = cb })
+        elseif tab.AddSlider then
+            return tab:AddSlider({ Name = name, Min = min, Max = max, Default = default, Increment = 1, Callback = cb })
+        end
+    end
+
+    local function addDropdown(tab, name, options, default, cb)
+        if tab.CreateDropdown then
+            return tab:CreateDropdown({ Name = name, Options = options, CurrentOption = default, Flag = name, Callback = cb })
+        elseif tab.AddDropdown then
+            return tab:AddDropdown({ Name = name, Options = options, Default = default, Callback = cb })
+        end
+    end
+
+    local function addButton(tab, name, cb)
+        if tab.CreateButton then
+            return tab:CreateButton({ Name = name, Callback = cb })
+        elseif tab.AddButton then
+            return tab:AddButton({ Name = name, Callback = cb })
+        end
+    end
+
+    local aimTab = createTab("Aimbot")
+    if aimTab then
+        addToggle(aimTab, "Enable Aimbot", Config.Aimbot.Enabled, function(v) Config.Aimbot.Enabled = v end)
+        addToggle(aimTab, "Hold Keybind", Config.Aimbot.HoldMode, function(v) Config.Aimbot.HoldMode = v end)
+        addSlider(aimTab, "FOV", 10, 600, Config.Aimbot.FOV, function(v) Config.Aimbot.FOV = v end)
+        addSlider(aimTab, "Smoothing", 1, 100, Config.Aimbot.Smoothing * 100, function(v) Config.Aimbot.Smoothing = v / 100 end)
+        addDropdown(aimTab, "Target Mode", {"Nearest", "LowestHP", "Crosshair"}, Config.Aimbot.TargetMode, function(v) Config.Aimbot.TargetMode = v end)
+        addDropdown(aimTab, "Aim Part", {"Head", "UpperTorso", "HumanoidRootPart"}, Config.Aimbot.AimPart, function(v) Config.Aimbot.AimPart = v end)
+        addToggle(aimTab, "Team Check", Config.Aimbot.TeamCheck, function(v) Config.Aimbot.TeamCheck = v end)
+        addToggle(aimTab, "Visible Check", Config.Aimbot.VisibleCheck, function(v) Config.Aimbot.VisibleCheck = v end)
+        addToggle(aimTab, "Show FOV Circle", Config.Aimbot.ShowFOV, function(v) Config.Aimbot.ShowFOV = v end)
+        addToggle(aimTab, "Show Center Marker", Config.Aimbot.ShowCenter, function(v) Config.Aimbot.ShowCenter = v end)
+    end
+
+    local espTab = createTab("ESP")
+    if espTab then
+        addToggle(espTab, "Enable ESP", Config.ESP.Enabled, function(v) Config.ESP.Enabled = v end)
+        addToggle(espTab, "Boxes", Config.ESP.Boxes, function(v) Config.ESP.Boxes = v end)
+        addToggle(espTab, "Health Bar", Config.ESP.HealthBar, function(v) Config.ESP.HealthBar = v end)
+        addToggle(espTab, "Names", Config.ESP.Names, function(v) Config.ESP.Names = v end)
+        addToggle(espTab, "Distance", Config.ESP.Distance, function(v) Config.ESP.Distance = v end)
+        addToggle(espTab, "Skeletons", Config.ESP.Skeletons, function(v) Config.ESP.Skeletons = v end)
+        addToggle(espTab, "Chams", Config.ESP.Chams, function(v) Config.ESP.Chams = v end)
+        addToggle(espTab, "Tracers", Config.ESP.Tracers, function(v) Config.ESP.Tracers = v end)
+        addSlider(espTab, "Max Distance", 50, 2000, Config.ESP.MaxDistance, function(v) Config.ESP.MaxDistance = v end)
+        addToggle(espTab, "Team Check", Config.ESP.TeamCheck, function(v) Config.ESP.TeamCheck = v end)
+    end
+
+    local silentTab = createTab("Silent")
+    if silentTab then
+        addToggle(silentTab, "Enable Silent Aim", Config.Silent.Enabled, function(v) Config.Silent.Enabled = v end)
+        addSlider(silentTab, "FOV", 10, 600, Config.Silent.FOV, function(v) Config.Silent.FOV = v end)
+        addSlider(silentTab, "Hit Chance", 1, 100, Config.Silent.HitChance, function(v) Config.Silent.HitChance = v end)
+        addDropdown(silentTab, "Aim Part", {"Head", "UpperTorso", "HumanoidRootPart"}, Config.Silent.AimPart, function(v) Config.Silent.AimPart = v end)
+        addToggle(silentTab, "Team Check", Config.Silent.TeamCheck, function(v) Config.Silent.TeamCheck = v end)
+    end
+
+    local trigTab = createTab("Trigger")
+    if trigTab then
+        addToggle(trigTab, "Enable Triggerbot", Config.Trigger.Enabled, function(v) Config.Trigger.Enabled = v end)
+        addSlider(trigTab, "FOV", 10, 300, Config.Trigger.FOV, function(v) Config.Trigger.FOV = v end)
+        addSlider(trigTab, "Delay (ms)", 0, 200, Config.Trigger.Delay, function(v) Config.Trigger.Delay = v end)
+        addToggle(trigTab, "Burst Mode", Config.Trigger.Burst, function(v) Config.Trigger.Burst = v end)
+        addSlider(trigTab, "Burst Count", 2, 10, Config.Trigger.BurstCount, function(v) Config.Trigger.BurstCount = v end)
+    end
+
+    local moveTab = createTab("Movement")
+    if moveTab then
+        addToggle(moveTab, "Speed Enabled", Config.Movement.SpeedEnabled, function(v) Config.Movement.SpeedEnabled = v end)
+        addSlider(moveTab, "Speed Value", 16, 200, Config.Movement.SpeedValue, function(v) Config.Movement.SpeedValue = v end)
+        addToggle(moveTab, "Jump Enabled", Config.Movement.JumpEnabled, function(v) Config.Movement.JumpEnabled = v end)
+        addSlider(moveTab, "Jump Power", 50, 300, Config.Movement.JumpValue, function(v) Config.Movement.JumpValue = v end)
+        addToggle(moveTab, "Fly", Config.Movement.FlyEnabled, function(v) Config.Movement.FlyEnabled = v end)
+        addSlider(moveTab, "Fly Speed", 10, 300, Config.Movement.FlySpeed, function(v) Config.Movement.FlySpeed = v end)
+        addToggle(moveTab, "Noclip", Config.Movement.NoclipEnabled, function(v) Config.Movement.NoclipEnabled = v end)
+    end
+
+    local miscTab = createTab("Misc")
+    if miscTab then
+        addToggle(miscTab, "Anti-AFK", Config.Misc.AntiAFK, function(v)
+            Config.Misc.AntiAFK = v
+            if v then safeCall(startAntiAFK) else safeCall(stopAntiAFK) end
+        end)
+        addToggle(miscTab, "Rapid Fire", Config.Misc.RapidFire, function(v) Config.Misc.RapidFire = v end)
+        addSlider(miscTab, "Rapid Fire Delay", 1, 20, Config.Misc.RapidFireDelay * 100, function(v) Config.Misc.RapidFireDelay = v / 100 end)
+        addToggle(miscTab, "Hitbox Expand", Config.Misc.HitboxExpand, function(v) Config.Misc.HitboxExpand = v end)
+        addSlider(miscTab, "Hitbox Size", 1, 10, Config.Misc.HitboxSize, function(v) Config.Misc.HitboxSize = v end)
+        addButton(miscTab, "Save Position", function() safeCall(savePosition) end)
+        addButton(miscTab, "Load Position", function() safeCall(loadPosition) end)
+        addButton(miscTab, "Teleport to Nearest Enemy", function()
+            local enemies = getEnemies(true, true)
+            if #enemies > 0 then safeCall(teleportToPlayer, enemies[1]) end
+        end)
+    end
+
+    local settingsTab = createTab("Settings")
+    if settingsTab then
+        addButton(settingsTab, "Save Config", function()
+            ENV.RIVALS_BROK_CONFIG = Config
+        end)
+        addButton(settingsTab, "Load Config", function()
+            if ENV.RIVALS_BROK_CONFIG then
+                for k, v in pairs(ENV.RIVALS_BROK_CONFIG) do
+                    if type(v) == "table" and type(Config[k]) == "table" then
+                        for k2, v2 in pairs(v) do
+                            if Config[k][k2] ~= nil then Config[k][k2] = v2 end
+                        end
+                    end
+                end
+            end
+        end)
+        addButton(settingsTab, "Unload Script", function()
+            safeCall(unload)
+        end)
+    end
+end
+
+safeCall(initUI)
+debugLabel.Text = "BROK READY"
+
+print("[BROK] RIVALS loaded. Bench ready.")
